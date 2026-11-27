@@ -4,6 +4,7 @@ import { createSupabaseMock, type MockUser, type SupabaseMock } from '../helpers
 import { rolesTable } from '../helpers/chat-session';
 import { jsonRequest } from '../helpers/request';
 import { FAKE_USAGE, fakeStream, fakeTextMessage, flushAsync } from '../helpers/anthropic-mock';
+import { PATHWAY_DRAFT_COMPLETE_MARKER } from '@/lib/pathway-draft-stream';
 
 const anthropic = vi.hoisted(() => ({ create: vi.fn(), stream: vi.fn() }));
 vi.mock('@anthropic-ai/sdk', () => ({
@@ -617,7 +618,7 @@ describe('POST /api/chat — signed-in modes: happy paths', () => {
     ['companion', 'contributor', ['pathway_contributor'], 8192, true, 'contribute'],
     ['extract-insights', undefined, ['adopter'], 1024, false, 'analyse'],
     ['extract-insights', 'contributor', ['pathway_contributor'], 1024, false, 'contribute'],
-    ['pathway-draft', undefined, ['pathway_contributor'], 9000, false, 'contribute'],
+    ['pathway-draft', undefined, ['pathway_contributor'], 34000, false, 'contribute'],
     ['analysis-doc', undefined, ['adopter'], 4096, false, 'analyse'],
     ['executive-summary', undefined, ['adopter'], 4096, false, 'analyse'],
   ])('%s (flow %s) streams Claude text back', async (mode, flow, roles, maxTokens, cached, area) => {
@@ -625,7 +626,8 @@ describe('POST /api/chat — signed-in modes: happy paths', () => {
     const res = await post({ mode, flow, messages: [userMsg()], grid: EMPTY_GRID, meta: {}, designId: 'd1' });
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toContain('text/plain');
-    expect(await res.text()).toBe('Hello there');
+    // Only a finished pathway draft carries the completion marker.
+    expect(await res.text()).toBe(mode === 'pathway-draft' ? `Hello there\n${PATHWAY_DRAFT_COMPLETE_MARKER}` : 'Hello there');
 
     const args = streamArgs();
     expect(args.model).toBe('claude-sonnet-4-6');
@@ -681,11 +683,53 @@ describe('POST /api/chat — signed-in modes: happy paths', () => {
     await (await post({ mode: 'pathway-draft', messages: [userMsg()] })).text();
     expect(buildGrounding).not.toHaveBeenCalled();
   });
+  it('drafts a pathway from the framework without its real-deployment examples; the companion keeps them', async () => {
+    signIn(USER, ['adopter', 'pathway_contributor']);
+    await (await post({ mode: 'pathway-draft', messages: [userMsg()] })).text();
+    const draft = systemText(streamArgs(0).system);
+    expect(draft).toContain('Insight form');
+    expect(draft).not.toMatch(/corpus example/i);
+    expect(draft).not.toContain('Nandurbar District Collector');
+
+    await (await post({ mode: 'companion', messages: [userMsg()] })).text();
+    const companion = systemText(streamArgs(1).system);
+    expect(companion).toMatch(/corpus example/i);
+    expect(companion).toContain('Nandurbar District Collector');
+  });
+
   it('includes existingPublishedDoc in a pathway-draft prompt', async () => {
     signIn(USER, ['pathway_contributor']);
     const res = await post({ mode: 'pathway-draft', messages: [userMsg()], existingPublishedDoc: 'EXISTING-DOC-MARKER' });
     await res.text();
     expect(systemText(streamArgs().system)).toContain('EXISTING-DOC-MARKER');
+  });
+
+  it.each(['max_tokens', 'refusal', null])(
+    'leaves the completion marker off a pathway draft that stopped with %s, and records it',
+    async (stopReason) => {
+      signIn(USER, ['pathway_contributor']);
+      anthropic.stream.mockImplementation(() => fakeStream(['# Draft', ' cut off mid-unit'], { stopReason }));
+      const res = await post({ mode: 'pathway-draft', messages: [userMsg()], designId: 'd1' });
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(text).toBe('# Draft cut off mid-unit');
+      expect(text).not.toContain(PATHWAY_DRAFT_COMPLETE_MARKER);
+      await vi.waitFor(() => expect(admin.ops('sys_errors', 'insert')).toHaveLength(1));
+      const row = admin.ops('sys_errors', 'insert')[0].payload as { message: string; context: Record<string, unknown> };
+      expect(row.message).toContain(`pathway-draft ended without finishing (stop_reason: ${stopReason ?? 'none'}, max_tokens: 34000)`);
+      expect(row.context).toMatchObject({ mode: 'pathway-draft', design_id: 'd1', kind: 'unexpected' });
+      // The tokens were still spent.
+      await vi.waitFor(() => expect(admin.ops('ai_usage', 'insert')).toHaveLength(1));
+      expect(admin.ops('ai_usage', 'insert')[0].payload).toMatchObject({ mode: 'pathway-draft', ok: true });
+    }
+  );
+
+  it('never adds the completion marker outside pathway-draft, even when another mode hits max_tokens', async () => {
+    anthropic.stream.mockImplementation(() => fakeStream(['Hello', ' there'], { stopReason: 'max_tokens' }));
+    const res = await post({ mode: 'companion', messages: [userMsg()] });
+    expect(await res.text()).toBe('Hello there');
+    await flushAsync();
+    expect(admin.ops('sys_errors', 'insert')).toHaveLength(0);
   });
 
   it('keeps spoofed prompt tags in the user turn, never in the system prompt', async () => {

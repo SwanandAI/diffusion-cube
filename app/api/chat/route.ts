@@ -27,6 +27,8 @@ import { messagesForMode, systemForMode } from '@/lib/prompt-cache';
 import { loadPublishedToolkitAssets } from '@/lib/toolkit-assets-server';
 
 import { logError, sessionUserId, withErrorHandling } from '@/lib/errors';
+import { PATHWAY_DRAFT_COMPLETE_MARKER, PATHWAY_DRAFT_MAX_TOKENS } from '@/lib/pathway-draft-stream';
+import { frameworkForGeneration } from '@/lib/framework-for-generation';
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
 const MODES = [
@@ -362,7 +364,9 @@ async function handlePOST(req: Request) {
   } else if (mode === 'pathway-draft') {
     const generationPromptContent = await loadPathwayGenerationPrompt();
     systemPrompt = pathwayDraftSystemPrompt(
-      frameworkContent,
+      // Without the real-deployment examples a draft would copy in as the
+      // contributor's own facts (lib/framework-for-generation.ts).
+      frameworkForGeneration(frameworkContent),
       generationPromptContent,
       grid ?? EMPTY_GRID,
       meta ?? {},
@@ -394,7 +398,10 @@ async function handlePOST(req: Request) {
     // A long companion reply plus its trailing <grid_update> JSON can run
     // past 2048 tokens and be cut off mid-block, so companion keeps 8192.
     // Ordinary short replies are unaffected — this is a ceiling, not a target.
-    max_tokens: mode === 'companion' ? 8192 : mode === 'extract-insights' ? 1024 : mode === 'pathway-draft' ? 9000 : 4096,
+    // pathway-draft regenerates a whole pathway in one reply — see
+    // PATHWAY_DRAFT_MAX_TOKENS (lib/pathway-draft-stream.ts).
+    max_tokens:
+      mode === 'companion' ? 8192 : mode === 'extract-insights' ? 1024 : mode === 'pathway-draft' ? PATHWAY_DRAFT_MAX_TOKENS : 4096,
     system: systemForMode(mode, systemPrompt),
     messages: messagesForMode(mode, messages),
   });
@@ -403,11 +410,33 @@ async function handlePOST(req: Request) {
   const readable = new ReadableStream({
     async start(controller) {
       let fullResponse = '';
+      let stopReason: string | null = null;
       try {
         for await (const chunk of stream) {
           if (chunk.type === 'content_block_delta' && chunk.delta.type === 'text_delta') {
             fullResponse += chunk.delta.text;
             controller.enqueue(encoder.encode(chunk.delta.text));
+          } else if (chunk.type === 'message_delta') {
+            stopReason = chunk.delta.stop_reason ?? stopReason;
+          }
+        }
+        // A pathway draft is saved (and may be published verbatim) only when
+        // it carries this marker, so add it only when the model finished.
+        // Anything else — max_tokens above all — leaves it off, and the
+        // client discards the cut-off document (lib/pathway-draft-stream.ts).
+        if (mode === 'pathway-draft') {
+          if (stopReason === 'end_turn') {
+            controller.enqueue(encoder.encode(`\n${PATHWAY_DRAFT_COMPLETE_MARKER}`));
+          } else {
+            const reason = `stop_reason: ${stopReason ?? 'none'}, max_tokens: ${PATHWAY_DRAFT_MAX_TOKENS}`;
+            logError('api/chat', new Error(`pathway-draft ended without finishing (${reason})`), {
+              mode,
+              flow,
+              design_id: designId,
+              kind: 'unexpected',
+              path: '/api/chat',
+              method: 'POST',
+            });
           }
         }
         controller.close();
