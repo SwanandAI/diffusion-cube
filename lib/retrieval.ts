@@ -263,6 +263,48 @@ export async function hybridSearch(opts: {
   return (data ?? []) as UnitHit[];
 }
 
+// Below this many distinct pathways, a search narrowed by the classifier's
+// dimension / stage / unit-type filters is topped up with an unfiltered one.
+export const RELAX_BELOW_PATHWAYS = 3;
+
+type SearchFilters = { dimension?: DimensionCode; stage?: Stage; unitTypes?: UnitType[] };
+
+// What the search did, for the routing log.
+interface SearchTrace {
+  filteredPathways: number | null; // distinct pathways the filtered search found; null when unfiltered
+  relaxed: boolean;
+}
+
+// The classifier's filters are a preference, not a requirement: Haiku sets
+// them inconsistently (the same question gets a stage on one run and none on
+// the next), and as hard SQL filters they can silently drop every pathway
+// outside one cell. So when the filtered search finds fewer than
+// RELAX_BELOW_PATHWAYS pathways, it is topped up with the same search
+// unfiltered — filtered hits first, then the rest, up to `count`. `slugs`
+// (the user's sector) is kept in both.
+async function searchUnits(opts: {
+  searchText: string;
+  slugs?: string[];
+  filters: SearchFilters;
+  count: number;
+  trace: SearchTrace;
+}): Promise<UnitHit[]> {
+  const { dimension, stage, unitTypes } = opts.filters;
+  const vector = await queryVector(opts.searchText);
+  const base = { searchText: opts.searchText, vector, slugs: opts.slugs, count: opts.count };
+  const filtered = await hybridSearch({ ...base, dimension, stage, unitTypes });
+  if (!dimension && !stage && !unitTypes?.length) return filtered;
+
+  const pathways = new Set(filtered.map((u) => u.slug)).size;
+  opts.trace.filteredPathways = pathways;
+  if (pathways >= RELAX_BELOW_PATHWAYS) return filtered;
+
+  opts.trace.relaxed = true;
+  const open = await hybridSearch(base);
+  const have = new Set(filtered.map((u) => u.id));
+  return [...filtered, ...open.filter((u) => !have.has(u.id))].slice(0, opts.count);
+}
+
 async function sourcePassages(slug: string, vector: string | null, count: number): Promise<Passage[]> {
   if (!vector) return [];
   const { data, error } = await createAdminClient().rpc('match_source_chunks', {
@@ -521,7 +563,54 @@ export async function buildGrounding(opts: {
 
   const cls = await classifyQuery({ messages: opts.messages, surface: opts.surface, published, openSlug: opts.openSlug, flow: opts.flow });
   const searchText = (opts.situationText && opts.surface === 'document' ? opts.situationText : cls.searchText) || '';
-  const filters = { dimension: cls.dimension, stage: cls.stage, unitTypes: cls.unitTypes };
+  const trace: SearchTrace = { filteredPathways: null, relaxed: false };
+  const grounding = await shapeGrounding(opts, published, cls, searchText, trace);
+  logRouting(opts, cls, searchText, trace, grounding);
+  return grounding;
+}
+
+// One line per grounded message: what the classifier decided and what the
+// search returned, so a pathway missing from an answer can be traced to
+// routing (kind / filters / search text) or to the model leaving it out.
+function logRouting(
+  opts: { surface: Surface; flow?: string | null; openSlug?: string | null },
+  cls: Classification,
+  searchText: string,
+  trace: SearchTrace,
+  grounding: Grounding
+) {
+  try {
+    console.info(
+      '[retrieval] routed',
+      JSON.stringify({
+        surface: opts.surface,
+        flow: opts.flow ?? null,
+        open_slug: opts.openSlug ?? null,
+        kind: cls.kind,
+        from_model: cls.fromModel,
+        named_slugs: cls.slugs,
+        dimension: cls.dimension ?? null,
+        stage: cls.stage ?? null,
+        unit_types: cls.unitTypes ?? [],
+        search_text: searchText.slice(0, 200),
+        filtered_pathways: trace.filteredPathways,
+        relaxed: trace.relaxed,
+        result_slugs: grounding.slugs,
+      })
+    );
+  } catch {
+    // Logging must never break a chat.
+  }
+}
+
+async function shapeGrounding(
+  opts: { surface: Surface; sector?: string | null; flow?: string | null },
+  published: PublishedCard[],
+  cls: Classification,
+  searchText: string,
+  trace: SearchTrace
+): Promise<Grounding> {
+  const filters: SearchFilters = { dimension: cls.dimension, stage: cls.stage, unitTypes: cls.unitTypes };
 
   if (cls.kind === 'specific') {
     const slugs = cls.slugs.slice(0, LIMITS.specific.documents);
@@ -546,7 +635,7 @@ export async function buildGrounding(opts: {
     const sectorSlugs = sector
       ? published.filter((p) => p.sector && (p.sector.toLowerCase().includes(sector) || sector.includes(p.sector.toLowerCase()))).map((p) => p.slug)
       : [];
-    const units = await hybridSearch({ searchText, slugs: sectorSlugs, ...filters, count: LIMITS.situation.units });
+    const units = await searchUnits({ searchText, slugs: sectorSlugs, filters, count: LIMITS.situation.units, trace });
     const ranked: string[] = [];
     for (const u of units) if (!ranked.includes(u.slug)) ranked.push(u.slug);
     const top = ranked.slice(0, LIMITS.situation.pathways);
@@ -566,7 +655,7 @@ export async function buildGrounding(opts: {
   }
 
   if (cls.kind === 'broad') {
-    const units = await hybridSearch({ searchText, ...filters, count: LIMITS.broad.units });
+    const units = await searchUnits({ searchText, filters, count: LIMITS.broad.units, trace });
     const kept: UnitHit[] = [];
     const seen: string[] = [];
     for (const u of units) {
@@ -584,7 +673,7 @@ export async function buildGrounding(opts: {
   }
 
   // patterns
-  const units = await hybridSearch({ searchText, ...filters, count: LIMITS.patterns.units });
+  const units = await searchUnits({ searchText, filters, count: LIMITS.patterns.units, trace });
   if (units.length === 0) return { kind: 'patterns', text: NOTHING, slugs: [] };
   const groups = groupPatterns(units);
   const text =

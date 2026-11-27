@@ -24,7 +24,7 @@ import { embedTexts } from '@/lib/embeddings';
 import { recordAiUsage } from '@/lib/ai-usage';
 import { getPublishedDocuments, listPublished, publicSourceTexts, type PublishedCard, type SourceText } from '@/lib/pathway-store';
 import {
-  buildGrounding, classifyQuery, CLASSIFIER_MODEL, COVERAGE_MODEL, groupPatterns, pathwayPassages, selectSourceText, SOURCE_TEXT_BUDGET, type UnitHit,
+  buildGrounding, classifyQuery, CLASSIFIER_MODEL, COVERAGE_MODEL, groupPatterns, pathwayPassages, RELAX_BELOW_PATHWAYS, selectSourceText, SOURCE_TEXT_BUDGET, type UnitHit,
 } from '@/lib/retrieval';
 
 const card = (slug: string, sector = 'Agriculture'): PublishedCard => ({
@@ -226,6 +226,73 @@ describe('buildGrounding', () => {
     vi.mocked(createAdminClient).mockReturnValue(admin.client);
     classifierSays({ kind: 'broad', pathway_slugs: [], search_text: 'x' });
     await expect(buildGrounding({ surface: 'analyse', messages: msgs('x') })).rejects.toMatchObject({ message: 'boom' });
+  });
+
+  describe('relaxing the classifier filters', () => {
+    // First (filtered) search returns `narrow`, the unfiltered one `wide`.
+    function searchesReturn(narrow: UnitHit[], wide: UnitHit[]) {
+      type Args = { filter_stage: string | null; filter_dimension: string | null; filter_types: string[] | null };
+      admin = createSupabaseMock({
+        rpc: {
+          match_pathway_units: (args) => {
+            const a = args as Args;
+            return { data: a.filter_stage || a.filter_dimension || a.filter_types ? narrow : wide };
+          },
+        },
+      });
+      vi.mocked(createAdminClient).mockReturnValue(admin.client);
+    }
+
+    it('tops a thin filtered search up with an unfiltered one, filtered hits first', async () => {
+      classifierSays({ kind: 'broad', pathway_slugs: [], stage: 'Pilot', search_text: 'data sharing' });
+      searchesReturn([unit('maha', 1)], [unit('naya', 2), unit('maha', 1), unit('blue-dots', 3)]);
+      const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('How did they share data at pilot?') });
+      expect(admin.rpc).toHaveBeenCalledTimes(2);
+      expect(admin.rpc.mock.calls[0][1]).toMatchObject({ filter_stage: 'Pilot' });
+      expect(admin.rpc.mock.calls[1][1]).toMatchObject({ filter_stage: null, filter_dimension: null, filter_types: null, query_text: 'data sharing' });
+      expect(g.slugs).toEqual(['maha', 'naya', 'blue-dots']);
+      // The duplicate unit from the unfiltered search is not repeated.
+      expect(g.text.split('(maha), Unit 1').length - 1).toBe(1);
+      // One embedding for both searches.
+      expect(embedTexts).toHaveBeenCalledTimes(1);
+    });
+
+    it(`keeps the filtered search alone when it already finds ${RELAX_BELOW_PATHWAYS}+ pathways`, async () => {
+      classifierSays({ kind: 'patterns', pathway_slugs: [], dimension: 'institution', search_text: 'x' });
+      searchesReturn([unit('maha', 1), unit('naya', 2), unit('blue-dots', 3)], [unit('other', 9)]);
+      const g = await buildGrounding({ surface: 'analyse', messages: msgs('q') });
+      expect(admin.rpc).toHaveBeenCalledTimes(1);
+      expect(g.slugs).not.toContain('other');
+    });
+
+    it('runs one search when the classifier set no filters', async () => {
+      classifierSays({ kind: 'broad', pathway_slugs: [], search_text: 'x' });
+      units = [unit('maha', 1)];
+      await buildGrounding({ surface: 'explore-overview', messages: msgs('q') });
+      expect(admin.rpc).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the user's sector in the unfiltered search", async () => {
+      classifierSays({ kind: 'situation', pathway_slugs: [], unit_types: ['Playbook'], search_text: 'helpline' });
+      searchesReturn([], [unit('maha', 1)]);
+      const g = await buildGrounding({ surface: 'analyse', messages: msgs('We run a farmer helpline'), sector: 'agriculture' });
+      expect(admin.rpc).toHaveBeenCalledTimes(2);
+      expect(admin.rpc.mock.calls[1][1]).toMatchObject({ filter_slugs: ['maha'], filter_types: null });
+      expect(g.slugs).toEqual(['maha']);
+    });
+  });
+
+  it('logs one routing line: the classifier decision and the pathways returned', async () => {
+    classifierSays({ kind: 'broad', pathway_slugs: [], stage: 'Pilot', search_text: 'data sharing' });
+    units = [unit('maha', 1)];
+    await buildGrounding({ surface: 'explore-overview', messages: msgs('q'), flow: 'explore' });
+    const lines = vi.mocked(console.info).mock.calls.filter((c) => c[0] === '[retrieval] routed');
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0][1] as string)).toEqual({
+      surface: 'explore-overview', flow: 'explore', open_slug: null, kind: 'broad', from_model: true, named_slugs: [],
+      dimension: null, stage: 'Pilot', unit_types: [], search_text: 'data sharing',
+      filtered_pathways: 1, relaxed: true, result_slugs: ['maha'],
+    });
   });
 
   it('says so when nothing is published yet, without calling Haiku', async () => {
