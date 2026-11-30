@@ -28,7 +28,7 @@ export interface FakeStreamOptions {
 // A stream that yields each string as a text_delta, interleaved with a
 // non-text event the route must skip.
 export function fakeStream(chunks: string[], options: FakeStreamOptions = {}) {
-  const { error, failAfter = chunks.length, model = 'claude-sonnet-4-6', stopReason = 'end_turn' } = options;
+  const { error, failAfter = chunks.length, model = 'claude-sonnet-5-5', stopReason = 'end_turn' } = options;
   return {
     async *[Symbol.asyncIterator]() {
       yield { type: 'message_start', message: {} };
@@ -45,11 +45,11 @@ export function fakeStream(chunks: string[], options: FakeStreamOptions = {}) {
   };
 }
 
-export function fakeTextMessage(text: string, model = 'claude-sonnet-4-6') {
+export function fakeTextMessage(text: string, model = 'claude-sonnet-5-5') {
   return { model, usage: FAKE_USAGE, content: [{ type: 'text', text }] };
 }
 
-export function fakeToolUseMessage(input: unknown, model = 'claude-sonnet-4-6') {
+export function fakeToolUseMessage(input: unknown, model = 'claude-sonnet-5-5') {
   return {
     model,
     usage: FAKE_USAGE,

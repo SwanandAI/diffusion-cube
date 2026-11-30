@@ -43,10 +43,10 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { extractText } from './extract-source-text';
+import { GENERATION_MODEL, GENERATION_SETTINGS } from '@/lib/models';
 
 if (existsSync('.env.local')) process.loadEnvFile('.env.local');
 
-const GENERATION_MODEL = 'claude-sonnet-4-6';
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(name);
@@ -108,11 +108,12 @@ ${framework}`;
     try {
       return await anthropic.messages
         .stream({
-          model: GENERATION_MODEL,
+          ...GENERATION_SETTINGS,
           // Full source conversion of a large source set can run past 32k
-          // output tokens; claude-sonnet-4-6 allows 64k. A cut-off reply is
+          // output tokens on Sonnet 4.6's tokenizer, ~1.45x that on Sonnet
+          // 5.5's; Sonnet 5.5 allows 128k. A cut-off reply is
           // still rejected below (stop_reason max_tokens).
-          max_tokens: 64000,
+          max_tokens: 96000,
           system,
           messages: [{ role: 'user', content: `Raw pathway material:\n\n${material}` }],
         })

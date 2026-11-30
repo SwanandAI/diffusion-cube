@@ -8,9 +8,10 @@
 // No server imports: shared by the route and the browser.
 
 // Room for a full-source pathway regenerated in one reply (a 40-unit pathway
-// is ~19k output tokens; claude-sonnet-4-6 allows up to 64k). A ceiling, not
-// a target: shorter drafts cost no more.
-export const PATHWAY_DRAFT_MAX_TOKENS = 34000;
+// is ~28k output tokens on Sonnet 5.5's tokenizer, ~19k on Sonnet 4.6's;
+// Sonnet 5.5 allows up to 128k). A ceiling, not a target: shorter drafts
+// cost no more.
+export const PATHWAY_DRAFT_MAX_TOKENS = 50000;
 
 export const PATHWAY_DRAFT_COMPLETE_MARKER = '<!-- pathway-draft-complete -->';
 
